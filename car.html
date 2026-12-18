@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>Разгон и тормоз — законы Ньютона в игре</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { min-height: 100%; background: #1d2b3a; font-family: Arial, sans-serif; color: #fff; }
+  body { display: flex; flex-direction: column; align-items: center; gap: 10px; padding: 12px; user-select: none; -webkit-user-select: none; touch-action: manipulation; }
+  h1 { font-size: 20px; }
+  canvas { width: min(100%, 960px); height: auto; background: #87ceeb; border-radius: 8px; box-shadow: 0 6px 24px rgba(0,0,0,.4); display: block; }
+  .controls { display: flex; gap: 12px; width: min(100%, 960px); }
+  .pedal { flex: 1; padding: 22px 0; font-size: 22px; font-weight: bold; border: 0; border-radius: 10px; color: #fff; cursor: pointer; touch-action: none; transition: transform .05s; }
+  .pedal.gas { background: #2f9e44; }
+  .pedal.brake { background: #e03131; }
+  .pedal.pressed { transform: scale(.96); filter: brightness(1.3); }
+  .bar { display: flex; gap: 10px; flex-wrap: wrap; justify-content: center; align-items: center; }
+  .bar a, .bar button { color: #fff; background: #2f4a63; border: 0; border-radius: 6px; padding: 8px 14px; font-size: 14px; cursor: pointer; text-decoration: none; }
+  .bar button.on { background: #d9480f; }
+  .bar button:disabled { opacity: .4; cursor: default; }
+  .hint { opacity: .75; font-size: 13px; text-align: center; max-width: 960px; }
+</style>
+</head>
+<body>
+<h1>Разгон и тормоз</h1>
+<canvas id="c" width="960" height="420"></canvas>
+<div class="controls">
+  <button class="pedal brake" id="brakeBtn">ТОРМОЗ</button>
+  <button class="pedal gas" id="gasBtn">ГАЗ</button>
+</div>
+<div class="bar">
+  <a href="index.html">← Меню</a>
+  <button id="cargoBtn">Груз: нет (G)</button>
+  <button id="restartBtn">Заново (R)</button>
+</div>
+<div class="hint">Держи «Газ» (→ или W), потом «Тормоз» (← / S / пробел). Остановись до стены в 60 м — и чем ближе к стене, тем больше очков.</div>
+
+<script>
+// ===== Числа игры (таблица 2 работы) =====
+const GAS = 3000, BRAKE = 6000, ROLL = 300;   // силы, ньютоны
+const MASS_EMPTY = 1000, MASS_CARGO = 2000;   // кг
+const WALL = 60;                              // стена, м от старта
+const CAR_LEN = 4;                            // длина машины, м (x — это перед машины)
+
+const W = 960, H = 420;
+const ROAD_Y = 230;                           // уровень дороги на экране
+const X0 = 50;                                // где на экране старт
+const PX_PER_M = (W - 110) / 62;              // масштаб: пиксели на метр
+
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const gasBtn = document.getElementById('gasBtn');
+const brakeBtn = document.getElementById('brakeBtn');
+const cargoBtn = document.getElementById('cargoBtn');
+const restartBtn = document.getElementById('restartBtn');
+
+let car, state, gas, brake, cargo = false, t, history, result, brakeStart, shake;
+let best = null;
+try { const b = localStorage.getItem('car_best'); if (b !== null) best = +b; } catch (e) {}
+
+function reset() {
+  car = { x: 0, v: 0, a: 0, m: cargo ? MASS_CARGO : MASS_EMPTY };
+  state = 'ready';     // ready | drive | win | crash
+  gas = false; brake = false;
+  t = 0; history = []; result = null; brakeStart = null; shake = 0;
+  cargoBtn.disabled = false;
+}
+
+function setCargo(on) {
+  if (state !== 'ready') return;
+  cargo = on;
+  car.m = cargo ? MASS_CARGO : MASS_EMPTY;
+  cargoBtn.textContent = `Груз: ${cargo ? 'да, 2000 кг' : 'нет, 1000 кг'} (G)`;
+  cargoBtn.classList.toggle('on', cargo);
+}
+
+// ===== Физика: листинг 1 =====
+function update(dt) {
+  if (shake > 0) shake = Math.max(0, shake - dt * 2);
+  if (state === 'win' || state === 'crash') return;
+  if (state === 'ready') {
+    if (gas) { state = 'drive'; cargoBtn.disabled = true; }
+    else return;
+  }
+
+  t += dt;
+  if (brake && brakeStart === null && car.v > 0) brakeStart = { t, x: car.x, v: car.v };
+
+  const F = (gas ? GAS : 0) - (brake ? BRAKE : 0);    // газ вперёд, тормоз назад
+  let net = F - (car.v > 0 ? ROLL : 0);                // минус трение
+  if (car.v <= 0 && net < 0) net = 0;                  // стоящую машину тормоз назад не тянет
+  car.a = net / car.m;                                 // формула (2): ускорение = сила / масса
+  car.v += car.a * dt;                                 // формула (3): новая скорость
+  if (car.v < 0) car.v = 0;                            // назад машина не едет
+  car.x += car.v * dt;                                 // формула (4): новое положение
+
+  if (history.length === 0 || t - history[history.length - 1].t > 0.05) history.push({ t, v: car.v, gas, brake });
+
+  // проверка стены
+  if (car.x >= WALL) {
+    car.x = WALL;
+    state = 'crash';
+    result = { v: car.v };
+    shake = 1;
+    car.v = 0; car.a = 0;
+    return;
+  }
+  // остановилась — победа
+  if (car.v === 0 && !gas && t > 0.1) {
+    state = 'win';
+    const gap = WALL - car.x;
+    result = { gap, brakePath: brakeStart ? car.x - brakeStart.x : 0, brakeTime: brakeStart ? t - brakeStart.t : 0 };
+    if (best === null || gap < best) { best = gap; try { localStorage.setItem('car_best', best); } catch (e) {} }
+  }
+}
+
+// ===== Рисование =====
+const mx = m => X0 + m * PX_PER_M;
+
+function drawScene() {
+  // небо и горы
+  const sky = ctx.createLinearGradient(0, 0, 0, ROAD_Y);
+  sky.addColorStop(0, '#5fa8d3'); sky.addColorStop(1, '#cdeaf5');
+  ctx.fillStyle = sky; ctx.fillRect(0, 0, W, ROAD_Y + 10);
+  ctx.fillStyle = '#9bb8a5';
+  ctx.beginPath(); ctx.moveTo(0, ROAD_Y);
+  for (let x = 0; x <= W; x += 80) ctx.lineTo(x, ROAD_Y - 40 - 30 * Math.sin(x * 0.013) - 15 * Math.sin(x * 0.037));
+  ctx.lineTo(W, ROAD_Y); ctx.fill();
+  // трава и дорога
+  ctx.fillStyle = '#5c940d'; ctx.fillRect(0, ROAD_Y, W, 8);
+  ctx.fillStyle = '#495057'; ctx.fillRect(0, ROAD_Y + 8, W, 60);
+  ctx.strokeStyle = '#f8f9fa'; ctx.lineWidth = 3; ctx.setLineDash([22, 18]);
+  ctx.beginPath(); ctx.moveTo(0, ROAD_Y + 38); ctx.lineTo(W, ROAD_Y + 38); ctx.stroke(); ctx.setLineDash([]);
+  ctx.fillStyle = '#5c940d'; ctx.fillRect(0, ROAD_Y + 68, W, H - ROAD_Y - 68);
+
+  // разметка метров
+  ctx.font = '11px Arial'; ctx.textAlign = 'center'; ctx.fillStyle = '#fff';
+  for (let m = 0; m <= 60; m += 10) {
+    ctx.fillRect(mx(m) - 1, ROAD_Y + 68, 2, 8);
+    ctx.fillText(m + ' м', mx(m), ROAD_Y + 90);
+  }
+  // линия старта
+  ctx.fillStyle = '#fff';
+  for (let i = 0; i < 6; i++) ctx.fillRect(mx(0) - 3 + (i % 2) * 3, ROAD_Y + 8 + i * 10, 3, 10);
+
+  // зона идеальной остановки (последние 3 м)
+  ctx.fillStyle = 'rgba(255, 212, 59, .35)';
+  ctx.fillRect(mx(WALL - 3), ROAD_Y + 8, 3 * PX_PER_M, 60);
+
+  // стена
+  const wx = mx(WALL);
+  ctx.fillStyle = '#a0522d';
+  ctx.fillRect(wx, ROAD_Y - 90, 26, 158);
+  ctx.strokeStyle = '#6b3410'; ctx.lineWidth = 1.5;
+  for (let row = 0; row < 11; row++) {
+    const y = ROAD_Y - 90 + row * 14.4;
+    ctx.beginPath(); ctx.moveTo(wx, y); ctx.lineTo(wx + 26, y); ctx.stroke();
+    const off = row % 2 ? 0 : 13;
+    ctx.beginPath(); ctx.moveTo(wx + off, y); ctx.lineTo(wx + off, y + 14.4); ctx.stroke();
+  }
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 12px Arial'; ctx.fillText('60 м', wx + 13, ROAD_Y - 96);
+}
+
+function drawCar() {
+  const front = mx(car.x);
+  const len = CAR_LEN * PX_PER_M;
+  const back = front - len;
+  const y = ROAD_Y + 30;
+  ctx.save();
+  if (shake > 0) ctx.translate((Math.random() - .5) * 14 * shake, (Math.random() - .5) * 8 * shake);
+  // тень
+  ctx.fillStyle = 'rgba(0,0,0,.3)'; ctx.fillRect(back + 4, y + 2, len - 6, 6);
+  // кузов
+  ctx.fillStyle = state === 'crash' ? '#862e9c' : '#1c7ed6';
+  ctx.beginPath();
+  ctx.moveTo(back, y - 4); ctx.lineTo(back, y - 22); ctx.lineTo(back + len * .25, y - 24);
+  ctx.lineTo(back + len * .38, y - 40); ctx.lineTo(back + len * .72, y - 40); ctx.lineTo(back + len * .85, y - 24);
+  ctx.lineTo(front, y - 20); ctx.lineTo(front, y - 4); ctx.closePath(); ctx.fill();
+  // окна
+  ctx.fillStyle = '#d0ebff';
+  ctx.beginPath(); ctx.moveTo(back + len * .41, y - 36); ctx.lineTo(back + len * .54, y - 36); ctx.lineTo(back + len * .54, y - 25); ctx.lineTo(back + len * .32, y - 25); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(back + len * .57, y - 36); ctx.lineTo(back + len * .7, y - 36); ctx.lineTo(back + len * .8, y - 25); ctx.lineTo(back + len * .57, y - 25); ctx.closePath(); ctx.fill();
+  // фары
+  ctx.fillStyle = '#ffe066'; ctx.fillRect(front - 4, y - 18, 4, 5);
+  ctx.fillStyle = brake && car.v > 0 || (brake && state === 'drive') ? '#ff2a2a' : '#a61e1e'; ctx.fillRect(back, y - 18, 4, 5);
+  // груз
+  if (cargo) {
+    ctx.fillStyle = '#c08a4a'; ctx.strokeStyle = '#7a5023'; ctx.lineWidth = 1.5;
+    ctx.fillRect(back + len * .05, y - 38, len * .22, 16); ctx.strokeRect(back + len * .05, y - 38, len * .22, 16);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 9px Arial'; ctx.textAlign = 'center'; ctx.fillText('+1т', back + len * .16, y - 27);
+  }
+  // колёса
+  const rot = car.x / 0.33;
+  for (const wxp of [back + len * .22, back + len * .8]) {
+    ctx.fillStyle = '#212529'; ctx.beginPath(); ctx.arc(wxp, y - 2, 8, 0, 7); ctx.fill();
+    ctx.strokeStyle = '#adb5bd'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(wxp + Math.cos(rot) * 5, y - 2 + Math.sin(rot) * 5); ctx.lineTo(wxp - Math.cos(rot) * 5, y - 2 - Math.sin(rot) * 5); ctx.stroke();
+  }
+  ctx.restore();
+
+  // стрелки сил над машиной
+  const cy = ROAD_Y - 60, cx = front - len / 2;
+  const arrow = (fromX, dx, color, label) => {
+    if (Math.abs(dx) < 2) return;
+    ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 4;
+    ctx.beginPath(); ctx.moveTo(fromX, cy); ctx.lineTo(fromX + dx, cy); ctx.stroke();
+    const s = Math.sign(dx);
+    ctx.beginPath(); ctx.moveTo(fromX + dx, cy); ctx.lineTo(fromX + dx - 9 * s, cy - 6); ctx.lineTo(fromX + dx - 9 * s, cy + 6); ctx.fill();
+    ctx.font = 'bold 11px Arial'; ctx.textAlign = 'center'; ctx.fillText(label, fromX + dx / 2, cy - 9);
+  };
+  if (state === 'drive') {
+    const k = 0.018;
+    if (gas) arrow(cx, GAS * k, '#2b8a3e', 'тяга 3000 Н');
+    if (brake && car.v > 0) arrow(cx, -BRAKE * k, '#c92a2a', 'тормоз 6000 Н');
+    if (car.v > 0 && !brake) arrow(cx - 4, -ROLL * k * 3, '#e67700', 'трение');
+  }
+}
+
+function drawHud() {
+  // панель слева
+  ctx.fillStyle = 'rgba(0,0,0,.6)'; ctx.fillRect(10, 10, 260, 150);
+  ctx.textAlign = 'left'; ctx.fillStyle = '#fff'; ctx.font = 'bold 26px Arial';
+  ctx.fillText(`${(car.v * 3.6).toFixed(0)} км/ч`, 20, 42);
+  ctx.font = '13px monospace';
+  const brakeA = (BRAKE + ROLL) / car.m;
+  const stopDist = car.v * car.v / (2 * brakeA);    // формула (5)
+  const left = WALL - car.x;
+  const lines = [
+    `скорость  ${car.v.toFixed(2)} м/с`,
+    `ускорение ${car.a.toFixed(2)} м/с²`,
+    `масса     ${car.m} кг`,
+    `проехали  ${car.x.toFixed(1)} м   время ${t.toFixed(2)} с`,
+    `до стены  ${left.toFixed(1)} м`,
+  ];
+  lines.forEach((l, i) => ctx.fillText(l, 20, 64 + i * 17));
+  // тормозной путь — подсказка
+  const danger = stopDist > left;
+  ctx.fillStyle = danger ? '#ff6b6b' : '#8ce99a';
+  ctx.fillText(`тормозной путь ${stopDist.toFixed(1)} м ${danger && car.v > 0 ? '— не успеешь!' : ''}`, 20, 64 + 5 * 17);
+
+  // полоска тормозного пути на дороге
+  if (state === 'drive' && car.v > 0) {
+    ctx.fillStyle = danger ? 'rgba(255, 80, 80, .45)' : 'rgba(140, 233, 154, .45)';
+    const from = mx(car.x), to = mx(Math.min(car.x + stopDist, WALL + 3));
+    ctx.fillRect(from, ROAD_Y + 52, to - from, 10);
+  }
+
+  // график скорости справа
+  const gx = W - 290, gy = ROAD_Y + 100, gw = 280, gh = H - ROAD_Y - 108;
+  ctx.fillStyle = 'rgba(0,0,0,.6)'; ctx.fillRect(gx, gy, gw, gh);
+  ctx.fillStyle = '#fff'; ctx.font = '11px Arial'; ctx.fillText('скорость v(t)', gx + 8, gy + 14);
+  const tMax = Math.max(8, t), vMax = 20;
+  ctx.strokeStyle = 'rgba(255,255,255,.2)'; ctx.lineWidth = 1;
+  for (let v = 5; v <= vMax; v += 5) { const yy = gy + gh - 10 - v / vMax * (gh - 28); ctx.beginPath(); ctx.moveTo(gx + 30, yy); ctx.lineTo(gx + gw - 8, yy); ctx.stroke(); ctx.fillText(v, gx + 8, yy + 4); }
+  ctx.lineWidth = 2.5;
+  for (let i = 1; i < history.length; i++) {
+    const p = history[i - 1], q = history[i];
+    ctx.strokeStyle = q.brake ? '#ff6b6b' : q.gas ? '#69db7c' : '#ced4da';
+    ctx.beginPath();
+    ctx.moveTo(gx + 30 + p.t / tMax * (gw - 40), gy + gh - 10 - p.v / vMax * (gh - 28));
+    ctx.lineTo(gx + 30 + q.t / tMax * (gw - 40), gy + gh - 10 - q.v / vMax * (gh - 28));
+    ctx.stroke();
+  }
+}
+
+function center(text, y, size, color) {
+  ctx.font = `bold ${size}px Arial`; ctx.textAlign = 'center';
+  ctx.lineWidth = 5; ctx.lineJoin = 'round'; ctx.strokeStyle = '#000'; ctx.strokeText(text, W / 2, y);
+  ctx.fillStyle = color; ctx.fillText(text, W / 2, y);
+}
+
+function drawMessages() {
+  if (state === 'ready') {
+    center('Держи ГАЗ, чтобы поехать', 195, 26, '#fff');
+    if (best !== null) center(`Рекорд: остановка в ${best.toFixed(2)} м от стены`, 380, 16, '#ffe066');
+  }
+  if (state === 'win') {
+    ctx.fillStyle = 'rgba(0,0,0,.45)'; ctx.fillRect(0, 0, W, H);
+    const g = result.gap;
+    const rating = g < 1 ? 'Идеально!' : g < 3 ? 'Отлично!' : g < 8 ? 'Хорошо' : 'Слишком рано';
+    center(`${rating} — остановка в ${g.toFixed(2)} м от стены`, 150, 28, '#8ce99a');
+    center(`Тормозной путь ${result.brakePath.toFixed(1)} м за ${result.brakeTime.toFixed(2)} с`, 190, 18, '#fff');
+    center(`Рекорд: ${best.toFixed(2)} м   ·   R или «Заново» — ещё раз`, 225, 16, '#ffe066');
+  }
+  if (state === 'crash') {
+    ctx.fillStyle = 'rgba(80,0,0,.45)'; ctx.fillRect(0, 0, W, H);
+    center('БАХ! Тормоз не успел', 150, 34, '#ff8787');
+    center(`Удар на скорости ${result.v.toFixed(1)} м/с (${(result.v * 3.6).toFixed(0)} км/ч)`, 190, 20, '#fff');
+    center('Тормозной путь = v² / (2a): быстрее в 2 раза → путь в 4 раза длиннее', 225, 15, '#ffe066');
+    center('R или «Заново» — ещё раз', 255, 15, '#fff');
+  }
+}
+
+function draw() {
+  drawScene();
+  drawCar();
+  drawHud();
+  drawMessages();
+}
+
+// ===== Игровой цикл (листинг 2) =====
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min((now - last) / 1000, 1 / 30);
+  last = now;
+  update(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+
+// ===== Управление =====
+function setGas(on) { gas = on; gasBtn.classList.toggle('pressed', on); }
+function setBrake(on) { brake = on; brakeBtn.classList.toggle('pressed', on); }
+
+window.addEventListener('keydown', e => {
+  if (e.repeat) return;
+  if (['ArrowRight', 'KeyW', 'ArrowUp', 'KeyD'].includes(e.code)) { e.preventDefault(); setGas(true); }
+  if (['ArrowLeft', 'KeyS', 'ArrowDown', 'Space', 'KeyA'].includes(e.code)) { e.preventDefault(); setBrake(true); }
+  if (e.code === 'KeyR') reset();
+  if (e.code === 'KeyG') setCargo(!cargo);
+});
+window.addEventListener('keyup', e => {
+  if (['ArrowRight', 'KeyW', 'ArrowUp', 'KeyD'].includes(e.code)) setGas(false);
+  if (['ArrowLeft', 'KeyS', 'ArrowDown', 'Space', 'KeyA'].includes(e.code)) setBrake(false);
+});
+function bindPedal(btn, setter) {
+  btn.addEventListener('pointerdown', e => { e.preventDefault(); btn.setPointerCapture(e.pointerId); setter(true); });
+  for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) btn.addEventListener(ev, () => setter(false));
+  btn.addEventListener('contextmenu', e => e.preventDefault());
+}
+bindPedal(gasBtn, setGas);
+bindPedal(brakeBtn, setBrake);
+window.addEventListener('blur', () => { setGas(false); setBrake(false); });
+cargoBtn.addEventListener('click', () => { setCargo(!cargo); cargoBtn.blur(); });
+restartBtn.addEventListener('click', () => { reset(); restartBtn.blur(); });
+
+reset();
+setCargo(false);
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
